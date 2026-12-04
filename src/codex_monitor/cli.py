@@ -1,15 +1,25 @@
 """codex-monitor: aggregate Codex CLI/Desktop token usage from rollout files.
 
 Codex writes per-session rollouts to ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
-(and ~/.codex/archived_sessions/). Each `token_count` event carries a cumulative
-`total_token_usage` for the session, so the LAST one per file is the session total.
+(and ~/.codex/archived_sessions/, where old ones may be zstd-compressed as
+.jsonl.zst -- read via the stdlib `compression.zstd` module, Python 3.14+).
+Usage is read from the `token_usage_record`
+ledger: one row per API call, so summing it is exact. Legacy rollouts only carry
+`token_count`, which snapshots a *cumulative* counter that a fork inherits from
+its parent and that compaction resets; those are reconstructed per segment, so the
+last snapshot alone neither re-counts inherited history nor drops reset segments.
 
-Token accounting (verified against rollouts):
-    total_tokens = input_tokens + output_tokens
-    reasoning_output_tokens  subset of output_tokens   (do NOT add)
-    cached_input_tokens      subset of input_tokens    (billed at cache-read rate)
+Token accounting (verified against every ledger record in the corpus):
+    total_tokens              = input_tokens + output_tokens
+    reasoning_output_tokens   subset of output_tokens   (do NOT add)
+    cached_input_tokens       subset of input_tokens     (billed at cache-read rate)
 
-Cost = uncached_in * price_in + cached_in * price_cached + output * price_out
+Cost = (input - cached) * price_in + cached * price_cached + output * price_out
+
+`cache_write_input_tokens` is never observed non-zero in this corpus. Treat it as
+ordinary (uncached) input: it is absent from OpenAI's published rate card, so the
+input rate is the safe floor under either reading -- subset of input or separate.
+
 
 Usage:
     codex-monitor                      # all sessions
@@ -17,7 +27,7 @@ Usage:
     codex-monitor --prices my.json --top 20
     codex-monitor --json               # machine-readable output
 
-Prices are USD per 1M tokens (public API rate card, Sep 2026). Override with a
+Prices are USD per 1M tokens (public API rate card, Dec 2026). Override with a
 JSON file: {"model": {"in": 5.0, "cached": 0.5, "out": 30.0}}.
 Unknown models price at DEFAULT_PRICE and are flagged with *.
 """
@@ -29,9 +39,20 @@ import os
 import sys
 from collections import defaultdict
 
+try:  # Python 3.14+: stdlib zstd, for Codex's compressed archived rollouts.
+    from compression import zstd as _zstd
+except ImportError:  # older Pythons: .zst files are skipped with a warning
+    _zstd = None
+
 # USD per 1M tokens: input / cached-read / output
 PRICE_TABLE = {
+    "gpt-6.2-astra":      {"in": 8.00,  "cached": 0.40,  "out": 40.00},
+    "gpt-6.2-sol":        {"in": 2.00,  "cached": 0.10,  "out": 10.00},
     "gpt-6-astra":        {"in": 10.00, "cached": 1.00,  "out": 50.00},
+    "gpt-6.1-sol":        {"in": 2.00,  "cached": 0.10,  "out": 10.00},
+    "gpt-6.1-terra":      {"in": 1.00,  "cached": 0.05,  "out": 5.00},
+    "gpt-6-sol":          {"in": 2.00,  "cached": 0.20,  "out": 10.00},
+    "gpt-6-luna":         {"in": 0.10,  "cached": 0.01,  "out": 0.50},
     "gpt-5.6-sol":        {"in": 5.00,  "cached": 0.50,  "out": 30.00},
     "gpt-5.6-terra":      {"in": 2.00,  "cached": 0.20,  "out": 12.00},
     "gpt-5.6-luna":       {"in": 0.20,  "cached": 0.02,  "out": 1.20},
@@ -51,52 +72,153 @@ USAGE_KEYS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
               "output_tokens", "reasoning_output_tokens", "total_tokens")
 
 
+def _int(v):
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _zero():
+    return {k: 0 for k in USAGE_KEYS}
+
+
+def _open_rollout(fp):
+    """Open a rollout file, decompressing .jsonl.zst archives transparently.
+
+    Returns None when zstd is unavailable (needs Python 3.14's stdlib module) so
+    callers can warn instead of silently dropping compressed history.
+    """
+    if fp.endswith(".zst"):
+        return _zstd.open(fp, "rt", encoding="utf-8", errors="replace") if _zstd else None
+    return open(fp, encoding="utf-8", errors="replace")
+
+
+def own_usage(events, ledger):
+    """Tokens a single rollout itself consumed -- the number the counters must yield.
+
+    `ledger` (per-call `token_usage_record` usages) is exact, so prefer it.
+    `events` (`token_count` snapshots) need care because the counter they read is
+    cumulative and shared: a fork starts at its parent's value, and compaction
+    resets it to zero mid-file. Taking the last snapshot therefore both over-counts
+    (inherited history that the parent's own rollout already bills) and under-counts
+    (everything before a reset). Reconstruction: subtract the seed -- whatever the
+    counter already held before our first call, i.e. first total minus its own last
+    usage -- then accumulate the running peak of each non-decreasing segment and bank
+    that peak the moment the counter drops.
+    """
+    if ledger:
+        acc = _zero()
+        for usage in ledger:
+            for k in USAGE_KEYS:
+                acc[k] += _int(usage.get(k))
+        return acc
+    acc, peak, seed = _zero(), _zero(), _zero()
+    seeded = False
+    prev = None
+    for total, last in events:
+        cur = {k: _int(total.get(k)) for k in USAGE_KEYS}
+        if prev is not None and cur["total_tokens"] < prev:
+            for k in USAGE_KEYS:
+                acc[k] += max(peak[k] - seed[k], 0)
+            peak, seed, seeded = _zero(), _zero(), False
+        if not seeded:
+            for k in USAGE_KEYS:
+                seed[k] = max(cur[k] - _int(last.get(k)), 0)
+            seeded = True
+        for k in USAGE_KEYS:
+            peak[k] = max(peak[k], cur[k])
+        prev = cur["total_tokens"]
+    for k in USAGE_KEYS:
+        acc[k] += max(peak[k] - seed[k], 0)
+    return acc
+
+
 def load_sessions(roots):
-    files = []
+    """One dict per rollout file, carrying per-model usage `rows` and metadata."""
+    paths = []
     for root in roots:
-        files += glob.glob(os.path.expanduser(root + "/**/*.jsonl"), recursive=True)
+        root = os.path.expanduser(root)
+        paths += glob.glob(root + "/**/*.jsonl", recursive=True)
+        paths += glob.glob(root + "/**/*.jsonl.zst", recursive=True)
     sessions, seen = [], set()
-    for fp in files:
+    skipped_zst = 0
+    for fp in paths:
         real = os.path.realpath(fp)
         if real in seen:
             continue
         seen.add(real)
         ts = cwd = origin = None
-        last_tc = None
-        model_votes = defaultdict(int)
+        votes = defaultdict(int)
+        turn_model = {}
+        events = []
+        ledger = []
         try:
-            with open(fp, encoding="utf-8", errors="replace") as f:
+            f = _open_rollout(fp)
+        except OSError:
+            continue
+        if f is None:
+            skipped_zst += 1
+            continue
+        try:
+            with f:
                 for line in f:
                     if '"session_meta"' in line:
                         try:
                             p = json.loads(line).get("payload") or {}
-                            ts, cwd, origin = p.get("timestamp"), p.get("cwd"), p.get("originator")
                         except (ValueError, KeyError):
-                            pass
+                            continue
+                        if ts is None:
+                            ts, cwd, origin = p.get("timestamp"), p.get("cwd"), p.get("originator")
                     elif '"token_count"' in line:
                         try:
                             p = json.loads(line)["payload"]
                             if p.get("type") == "token_count" and p.get("info"):
-                                last_tc = p["info"]
+                                info = p["info"]
+                                events.append((info.get("total_token_usage") or {},
+                                               info.get("last_token_usage") or {}))
+                        except (ValueError, KeyError):
+                            pass
+                    elif '"token_usage_record"' in line:
+                        try:
+                            p = json.loads(line)["payload"] or {}
+                            ledger.append((p.get("turn_id"), p.get("usage") or {}))
                         except (ValueError, KeyError):
                             pass
                     elif '"turn_context"' in line:
                         try:
-                            m = json.loads(line)["payload"].get("model")
+                            p = json.loads(line)["payload"] or {}
+                            m = p.get("model")
                             if m:
-                                model_votes[m] += 1
+                                votes[m] += 1
+                                turn_model.setdefault(p.get("turn_id"), m)
                         except (ValueError, KeyError):
                             pass
         except OSError:
             continue
-        if last_tc is None:
+        if not events and not ledger:
             continue
-        tu = last_tc.get("total_token_usage") or {}
-        model = max(model_votes, key=model_votes.get) if model_votes else "?"
-        s = {"file": fp, "ts": ts or "?", "cwd": cwd or "?",
-             "origin": origin or "?", "model": model}
-        s.update({k: int(tu.get(k, 0) or 0) for k in USAGE_KEYS})
-        sessions.append(s)
+        fallback = max(votes, key=votes.get) if votes else "?"
+        if ledger:
+            # Attribute each call by the model of its own turn: a file's turn_context
+            # rows need not agree with what actually answered (a guardian fork bills
+            # under codex-auto-review while its parent's turns ran on the main model).
+            groups = defaultdict(lambda: {"events": [], "ledger": []})
+            for turn, usage in ledger:
+                groups[turn_model.get(turn) or fallback]["ledger"].append(usage)
+        else:
+            groups = {fallback: {"events": events, "ledger": []}}
+        rows = [(m, own_usage(g["events"], g["ledger"])) for m, g in groups.items()]
+        rows = [(m, u) for m, u in rows if any(u.values())]
+        if not rows:
+            continue
+        last = events[-1][0] if events else {}
+        sessions.append({"file": fp, "ts": ts or "?", "cwd": cwd or "?",
+                         "origin": origin or "?", "rows": rows,
+                         "counter": {k: _int(last.get(k)) for k in USAGE_KEYS}})
+    if skipped_zst and _zstd is None:
+        print(f"warning: skipped {skipped_zst} compressed (.jsonl.zst) rollout files: "
+              f"zstd archives need Python 3.14+ (stdlib compression.zstd)", file=sys.stderr)
     return sessions
 
 
@@ -105,11 +227,15 @@ def price_of(model, table):
 
 
 def cost_of(tok, model, table):
-    """tok: dict with input/cached/output sums for one model's usage; returns USD."""
+    """tok: input/cached/output sums for one model's usage; returns USD.
+
+    cached_input_tokens is a subset of input_tokens, so only the remainder is
+    billed at the full input rate.
+    """
     p, _known = price_of(model, table)
     p = p or DEFAULT_PRICE
-    uncached = tok["input_tokens"] - tok["cached_input_tokens"]
-    return (uncached * p["in"] + tok["cached_input_tokens"] * p["cached"]
+    billed = tok["input_tokens"] - tok["cached_input_tokens"]
+    return (max(billed, 0) * p["in"] + tok["cached_input_tokens"] * p["cached"]
             + tok["output_tokens"] * p["out"]) / 1e6
 
 
@@ -135,14 +261,19 @@ def table(headers, rows, aligns=None):
     return "\n".join(out)
 
 
-def bucket(sessions, keyfn):
-    agg = defaultdict(lambda: {k: 0 for k in USAGE_KEYS} | {"sessions": 0, "by_model": defaultdict(lambda: {k: 0 for k in USAGE_KEYS})})
-    for s in sessions:
-        b = agg[keyfn(s)]
-        b["sessions"] += 1
+def bucket(rows, keyfn):
+    def new():
+        return {k: 0 for k in USAGE_KEYS} | {"files": set(), "sessions": 0,
+                                              "by_model": defaultdict(_zero)}
+    agg = defaultdict(new)
+    for r in rows:
+        b = agg[keyfn(r)]
+        if r["file"] not in b["files"]:
+            b["files"].add(r["file"])
+            b["sessions"] += 1
         for k in USAGE_KEYS:
-            b[k] += s[k]
-            b["by_model"][s["model"]][k] += s[k]
+            b[k] += r[k]
+            b["by_model"][r["model"]][k] += r[k]
     return agg
 
 
@@ -160,8 +291,6 @@ def main():
     if args.prices:
         with open(os.path.expanduser(args.prices)) as f:
             table_prices.update(json.load(f))
-    global PRICE_TABLE_USER
-    PRICE_TABLE_USER = table_prices
 
     sessions = load_sessions([r.strip() for r in args.roots.split(";") if r.strip()])
     if args.days:
@@ -172,24 +301,37 @@ def main():
         print("no sessions with usage found", file=sys.stderr)
         return 1
 
-    total = {k: sum(s[k] for s in sessions) for k in USAGE_KEYS}
+    rows = [dict(s, model=m, **u) for s in sessions for m, u in s["rows"]]
+    total = {k: sum(r[k] for r in rows) for k in USAGE_KEYS}
     total["sessions"] = len(sessions)
-    by_model = bucket(sessions, lambda s: s["model"])
-    by_month = bucket(sessions, lambda s: s["ts"][:7])
-    by_project = bucket(sessions, lambda s: s["cwd"])
-    by_client = bucket(sessions, lambda s: s["origin"])
+    by_model = bucket(rows, lambda r: r["model"])
+    by_month = bucket(rows, lambda r: r["ts"][:7])
+    by_project = bucket(rows, lambda r: r["cwd"])
+    by_client = bucket(rows, lambda r: r["origin"])
 
     grand_cost = sum(cost_of(d, m, table_prices) for m, d in by_model.items())
+    # The cumulative counters' own claim, kept to contrast with the ledger sum: it
+    # exceeds it by inherited fork history (double-billed) and falls short of it by
+    # everything compaction reset out of sight. Either way it is not consumption.
+    claimed = sum(s["counter"]["total_tokens"] for s in sessions)
+    own = total["total_tokens"]
+    inherited = sum(max(s["counter"]["total_tokens"]
+                        - sum(u["total_tokens"] for _, u in s["rows"]), 0) for s in sessions)
+    hidden = sum(max(sum(u["total_tokens"] for _, u in s["rows"])
+                     - s["counter"]["total_tokens"], 0) for s in sessions)
 
     if args.json:
         def slim(agg):
-            return {k: {kk: vv for kk, vv in v.items() if kk != "by_model"}
+            return {k: {kk: vv for kk, vv in v.items() if kk not in ("by_model", "files")}
                     | {"cost_usd": round(sum(cost_of(md, mm, table_prices)
                                              for mm, md in v["by_model"].items()), 2)}
                     for k, v in agg.items()}
         print(json.dumps({
             "total": total | {"cost_usd": round(grand_cost, 2),
                               "avg_price_per_mtok": round(grand_cost / (total["total_tokens"] / 1e6), 3) if total["total_tokens"] else 0},
+            "counters": {"claimed_total_tokens": claimed, "inherited_tokens": inherited,
+                        "reset_hidden_tokens": hidden,
+                        "ledger_share_of_claim": round(own / claimed, 4) if claimed else 0},
             "by_model": slim(by_model), "by_month": slim(by_month),
             "by_project": slim(by_project), "by_client": slim(by_client),
         }, indent=2))
@@ -223,9 +365,13 @@ def main():
           f"{fmt_tok(total['total_tokens'])} total | "
           f"${grand_cost:,.2f} API-equivalent | "
           f"avg ${grand_cost / (total['total_tokens'] / 1e6):.2f}/Mtok\n")
-
     print("=== BY MODEL ===")
     print(table(hdr, model_rows(by_model), al))
+
+    if claimed and (inherited or hidden):
+        print(f"\ncumulative counters alone would report {fmt_tok(claimed)} "
+              f"({claimed / own:.2f}x actual): {fmt_tok(inherited)} inherited from fork "
+              f"parents double-billed, {fmt_tok(hidden)} hidden by compaction resets.")
 
     print("\n=== BY MONTH ===")
     rows = []
@@ -262,7 +408,7 @@ def main():
     if unknown:
         print(f"\n* priced with default rate: {', '.join(unknown)} "
               f"(override via --prices)")
-    print("\nRates: public API rate card (Aug 2026), USD/1M tokens. ChatGPT-plan usage "
+    print("\nRates: public API rate card (Dec 2026), USD/1M tokens. ChatGPT-plan usage "
           "is credit-based; this is API-equivalent, not billed.")
     return 0
 

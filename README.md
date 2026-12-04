@@ -7,10 +7,16 @@ as a [`uv` tool](https://docs.astral.sh/uv/concepts/tools/).
 ## How it works
 
 Codex writes per-session rollouts to `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`
-(and `~/.codex/archived_sessions/`). Each `token_count` event carries a cumulative
-`total_token_usage` for the session, so the **last** one per file is the session total.
+(and `~/.codex/archived_sessions/`, where older rollouts are zstd-compressed as
+`.jsonl.zst`). Usage comes from the `token_usage_record`
+ledger: one row per API call, so summing it is exact. Legacy rollouts carry only
+`token_count`, which snapshots a *cumulative* counter shared with the parent thread;
+those are reconstructed per segment (subtract the seed the fork inherited, then track
+the running peak of each non-decreasing run). Never take the last snapshot per file:
+it re-counts history a fork inherited from its parent and drops whatever compaction
+reset out of sight. Corpus-wide the counters alone over-report 1.25x.
 
-Token accounting (verified against rollouts):
+Token accounting (verified against every ledger record in the corpus):
 
 ```
 total_tokens              = input_tokens + output_tokens
@@ -25,6 +31,8 @@ cost = uncached_in × price_in + cached_in × price_cached + out × price_out
 ```
 
 Breakdowns: by model, by month, top projects (by `cwd`), by client (CLI vs Desktop).
+A line under **BY MODEL** compares the ledger total with what the raw cumulative
+counters alone would claim, so an inflated figure from another tool is diagnosable.
 
 ## Install
 
@@ -62,7 +70,7 @@ codex-monitor --json               # machine-readable output
 
 ## Prices
 
-Built-in `PRICE_TABLE` is the public OpenAI API rate card (Sep 2026), USD per 1M
+Built-in `PRICE_TABLE` is the public OpenAI API rate card (Dec 2026), USD per 1M
 tokens (`in` / `cached` / `out`). Unknown models are priced at `DEFAULT_PRICE`
 (gpt-5.6-sol rates) and flagged with `*` in the output.
 
@@ -81,9 +89,14 @@ codex-monitor --prices prices.json
 
 ## Caveats
 
-- `gpt-6-astra` bills 2x input/cached and 1.5x output for requests over 272K
-  input tokens; the price table uses standard rates and ignores this surcharge.
+- The gpt-6 family bills 2x input/cached and 1.5x output for requests over 272K
+  input tokens; the price table uses standard short-context rates and ignores
+  this surcharge. (`gpt-6.1-sol` in Codex uses a 500K default window with no
+  surcharge for subscription usage.)
 - ChatGPT-plan usage is credit-based; the `$` figures are **API-equivalent, not billed**.
 - `codex-auto-review` and `gpt-5.3-codex-spark` have no published rate card and
   reuse the gpt-5.3-codex rates — verify if this matters.
-- Sessions with no `token_count` event are skipped.
+- Files with neither a `token_usage_record` ledger nor a `token_count` event are skipped.
+- Reading `.jsonl.zst` archives needs Python 3.14+ (stdlib `compression.zstd`); on
+  older Pythons they are skipped with a warning, so pre-3.14 installs miss archived
+  history. Keep the tool on 3.14+ (`uv tool install --python 3.14 ...`).

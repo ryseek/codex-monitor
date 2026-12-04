@@ -67,6 +67,12 @@ codex-monitor --json               # machine-readable output
 | `--prices FILE` | built-in table | JSON price overrides |
 | `--top N` | `12` | number of projects to show |
 | `--json` | off | emit JSON instead of tables |
+| `--no-cache` | off | rescan every rollout file instead of using the session cache |
+
+Parsed sessions are cached in `~/.cache/codex-monitor/` keyed by each file's
+mtime and size, so warm runs skip re-reading the corpus (~9s cold, ~0.07s warm
+on a 2 GB / 950-file history). A rollout that changes — a new turn, compaction —
+is reparsed on the next run automatically; `--no-cache` forces a full rescan.
 
 ## Prices
 

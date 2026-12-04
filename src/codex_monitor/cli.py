@@ -134,88 +134,160 @@ def own_usage(events, ledger):
     return acc
 
 
-def load_sessions(roots):
-    """One dict per rollout file, carrying per-model usage `rows` and metadata."""
+def _parse_rollout(fp):
+    """Parse one rollout file into a session dict; None if it carries no usage.
+
+    Unreadable files report as None too -- they are skipped, not fatal.
+    """
+    ts = cwd = origin = None
+    votes = defaultdict(int)
+    turn_model = {}
+    events = []
+    ledger = []
+    f = _open_rollout(fp)
+    if f is None:  # zstd archive without the 3.14+ stdlib module
+        return None
+    try:
+        with f:
+            for line in f:
+                if '"session_meta"' in line:
+                    try:
+                        p = json.loads(line).get("payload") or {}
+                    except (ValueError, KeyError):
+                        continue
+                    if ts is None:
+                        ts, cwd, origin = p.get("timestamp"), p.get("cwd"), p.get("originator")
+                elif '"token_count"' in line:
+                    try:
+                        p = json.loads(line)["payload"]
+                        if p.get("type") == "token_count" and p.get("info"):
+                            info = p["info"]
+                            events.append((info.get("total_token_usage") or {},
+                                           info.get("last_token_usage") or {}))
+                    except (ValueError, KeyError):
+                        pass
+                elif '"token_usage_record"' in line:
+                    try:
+                        p = json.loads(line)["payload"] or {}
+                        ledger.append((p.get("turn_id"), p.get("usage") or {}))
+                    except (ValueError, KeyError):
+                        pass
+                elif '"turn_context"' in line:
+                    try:
+                        p = json.loads(line)["payload"] or {}
+                        m = p.get("model")
+                        if m:
+                            votes[m] += 1
+                            turn_model.setdefault(p.get("turn_id"), m)
+                    except (ValueError, KeyError):
+                        pass
+    except OSError:
+        return None
+    if not events and not ledger:
+        return None
+    fallback = max(votes, key=votes.get) if votes else "?"
+    if ledger:
+        # Attribute each call by the model of its own turn: a file's turn_context
+        # rows need not agree with what actually answered (a guardian fork bills
+        # under codex-auto-review while its parent's turns ran on the main model).
+        groups = defaultdict(lambda: {"events": [], "ledger": []})
+        for turn, usage in ledger:
+            groups[turn_model.get(turn) or fallback]["ledger"].append(usage)
+    else:
+        groups = {fallback: {"events": events, "ledger": []}}
+    rows = [(m, own_usage(g["events"], g["ledger"])) for m, g in groups.items()]
+    rows = [(m, u) for m, u in rows if any(u.values())]
+    if not rows:
+        return None
+    last = events[-1][0] if events else {}
+    return {"file": fp, "ts": ts or "?", "cwd": cwd or "?",
+            "origin": origin or "?", "rows": rows,
+            "counter": {k: _int(last.get(k)) for k in USAGE_KEYS}}
+
+
+CACHE_VERSION = 1
+
+
+def _cache_path():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(base, "codex-monitor", f"sessions-v{CACHE_VERSION}.json")
+
+
+def _load_cache(fp):
+    """Previously parsed sessions keyed by rollout realpath; {} when unusable."""
+    try:
+        with open(fp, encoding="utf-8") as f:
+            d = json.load(f)
+        files = d.get("files")
+        return files if d.get("version") == CACHE_VERSION and isinstance(files, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_cache(fp, files):
+    """Persist the cache atomically; best-effort, never fatal."""
+    try:
+        os.makedirs(os.path.dirname(fp), exist_ok=True)
+        tmp = f"{fp}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": CACHE_VERSION, "files": files}, f)
+        os.replace(tmp, fp)
+    except OSError:
+        pass
+
+
+def load_sessions(roots, use_cache=True):
+    """One dict per rollout file, carrying per-model usage `rows` and metadata.
+
+    With `use_cache`, each file's parsed session is persisted under its
+    (mtime, size) -- stat-ed before parsing, so a file appended to mid-scan is
+    re-parsed next run, not trusted -- and reused while it is unchanged. Warm
+    runs therefore skip decompressing and re-reading the whole corpus. Entries
+    for files that left the roots are pruned on save.
+    """
     paths = []
     for root in roots:
         root = os.path.expanduser(root)
         paths += glob.glob(root + "/**/*.jsonl", recursive=True)
         paths += glob.glob(root + "/**/*.jsonl.zst", recursive=True)
+    cache_fp = _cache_path()
+    cache = _load_cache(cache_fp) if use_cache else {}
     sessions, seen = [], set()
-    skipped_zst = 0
+    skipped_zst = hits = parsed = 0
     for fp in paths:
         real = os.path.realpath(fp)
         if real in seen:
             continue
         seen.add(real)
-        ts = cwd = origin = None
-        votes = defaultdict(int)
-        turn_model = {}
-        events = []
-        ledger = []
-        try:
-            f = _open_rollout(fp)
-        except OSError:
-            continue
-        if f is None:
+        if fp.endswith(".zst") and _zstd is None:
             skipped_zst += 1
             continue
-        try:
-            with f:
-                for line in f:
-                    if '"session_meta"' in line:
-                        try:
-                            p = json.loads(line).get("payload") or {}
-                        except (ValueError, KeyError):
-                            continue
-                        if ts is None:
-                            ts, cwd, origin = p.get("timestamp"), p.get("cwd"), p.get("originator")
-                    elif '"token_count"' in line:
-                        try:
-                            p = json.loads(line)["payload"]
-                            if p.get("type") == "token_count" and p.get("info"):
-                                info = p["info"]
-                                events.append((info.get("total_token_usage") or {},
-                                               info.get("last_token_usage") or {}))
-                        except (ValueError, KeyError):
-                            pass
-                    elif '"token_usage_record"' in line:
-                        try:
-                            p = json.loads(line)["payload"] or {}
-                            ledger.append((p.get("turn_id"), p.get("usage") or {}))
-                        except (ValueError, KeyError):
-                            pass
-                    elif '"turn_context"' in line:
-                        try:
-                            p = json.loads(line)["payload"] or {}
-                            m = p.get("model")
-                            if m:
-                                votes[m] += 1
-                                turn_model.setdefault(p.get("turn_id"), m)
-                        except (ValueError, KeyError):
-                            pass
-        except OSError:
-            continue
-        if not events and not ledger:
-            continue
-        fallback = max(votes, key=votes.get) if votes else "?"
-        if ledger:
-            # Attribute each call by the model of its own turn: a file's turn_context
-            # rows need not agree with what actually answered (a guardian fork bills
-            # under codex-auto-review while its parent's turns ran on the main model).
-            groups = defaultdict(lambda: {"events": [], "ledger": []})
-            for turn, usage in ledger:
-                groups[turn_model.get(turn) or fallback]["ledger"].append(usage)
-        else:
-            groups = {fallback: {"events": events, "ledger": []}}
-        rows = [(m, own_usage(g["events"], g["ledger"])) for m, g in groups.items()]
-        rows = [(m, u) for m, u in rows if any(u.values())]
-        if not rows:
-            continue
-        last = events[-1][0] if events else {}
-        sessions.append({"file": fp, "ts": ts or "?", "cwd": cwd or "?",
-                         "origin": origin or "?", "rows": rows,
-                         "counter": {k: _int(last.get(k)) for k in USAGE_KEYS}})
+        st = None
+        if use_cache:
+            try:
+                st = os.stat(fp)
+            except OSError:
+                continue
+            entry = cache.get(real)
+            if (entry is not None and entry.get("mtime") == st.st_mtime
+                    and entry.get("size") == st.st_size):
+                hits += 1
+                if entry.get("session"):
+                    sessions.append(entry["session"])
+                continue
+        session = _parse_rollout(fp)
+        if use_cache and st is not None:
+            cache[real] = {"mtime": st.st_mtime, "size": st.st_size, "session": session}
+        parsed += 1
+        if session:
+            sessions.append(session)
+    if use_cache:
+        for real in list(cache):
+            if real not in seen:
+                del cache[real]
+        _save_cache(cache_fp, cache)
+        print(f"codex-monitor: {hits} cached, {parsed} parsed, "
+              f"{len(sessions)} sessions with usage", file=sys.stderr)
     if skipped_zst and _zstd is None:
         print(f"warning: skipped {skipped_zst} compressed (.jsonl.zst) rollout files: "
               f"zstd archives need Python 3.14+ (stdlib compression.zstd)", file=sys.stderr)
@@ -285,6 +357,8 @@ def main():
     ap.add_argument("--prices", metavar="FILE", help="JSON price overrides (model -> {in,cached,out})")
     ap.add_argument("--top", type=int, default=12, help="projects to show (default: %(default)s)")
     ap.add_argument("--json", action="store_true", help="emit JSON instead of tables")
+    ap.add_argument("--no-cache", action="store_true",
+                    help="rescan every rollout file instead of reusing the parsed-session cache")
     args = ap.parse_args()
 
     table_prices = dict(PRICE_TABLE)
@@ -292,7 +366,8 @@ def main():
         with open(os.path.expanduser(args.prices)) as f:
             table_prices.update(json.load(f))
 
-    sessions = load_sessions([r.strip() for r in args.roots.split(";") if r.strip()])
+    sessions = load_sessions([r.strip() for r in args.roots.split(";") if r.strip()],
+                             use_cache=not args.no_cache)
     if args.days:
         from datetime import datetime, timezone, timedelta
         cutoff = (datetime.now(timezone.utc) - timedelta(days=args.days)).strftime("%Y-%m-%dT%H:%M:%S")

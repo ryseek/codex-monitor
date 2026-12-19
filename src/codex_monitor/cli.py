@@ -46,6 +46,8 @@ except ImportError:  # older Pythons: .zst files are skipped with a warning
 
 # USD per 1M tokens: input / cached-read / output
 PRICE_TABLE = {
+    # gpt-6.3-astra launched Dec 11 2026 on gpt-6.2-astra's rate card.
+    "gpt-6.3-astra":      {"in": 8.00,  "cached": 0.40,  "out": 40.00},
     "gpt-6.2-astra":      {"in": 8.00,  "cached": 0.40,  "out": 40.00},
     "gpt-6.2-sol":        {"in": 2.00,  "cached": 0.10,  "out": 10.00},
     "gpt-6-astra":        {"in": 10.00, "cached": 1.00,  "out": 50.00},
@@ -116,7 +118,8 @@ def own_usage(events, ledger):
     acc, peak, seed = _zero(), _zero(), _zero()
     seeded = False
     prev = None
-    for total, last in events:
+    for ev in events:
+        total, last = ev[0], ev[1]
         cur = {k: _int(total.get(k)) for k in USAGE_KEYS}
         if prev is not None and cur["total_tokens"] < prev:
             for k in USAGE_KEYS:
@@ -132,6 +135,41 @@ def own_usage(events, ledger):
     for k in USAGE_KEYS:
         acc[k] += max(peak[k] - seed[k], 0)
     return acc
+
+
+def _snapshot_timeline(events, model, default_ts="?"):
+    """Date legacy cumulative snapshots: attribute each counter increment to its event.
+
+    Mirrors own_usage's seed/reset rules, but splits consumption across event
+    timestamps so long-lived rollouts can be windowed and bucketed by when usage
+    actually happened rather than when the file was created.
+    """
+    timeline = []
+    peak, seed = _zero(), _zero()
+    seeded = False
+    prev = None
+    for ev in events:
+        total, last = ev[0], ev[1]
+        ets = ev[2] if len(ev) > 2 else None
+        cur = {k: _int(total.get(k)) for k in USAGE_KEYS}
+        inc = _zero()
+        if prev is not None and cur["total_tokens"] < prev:
+            peak, seed, seeded = _zero(), _zero(), False
+        if not seeded:
+            for k in USAGE_KEYS:
+                seed[k] = max(cur[k] - _int(last.get(k)), 0)
+                inc[k] = max(cur[k] - seed[k], 0)
+            seeded = True
+        else:
+            for k in USAGE_KEYS:
+                if cur[k] > peak[k]:
+                    inc[k] = cur[k] - peak[k]
+        for k in USAGE_KEYS:
+            peak[k] = max(peak[k], cur[k])
+        prev = cur["total_tokens"]
+        if any(inc.values()):
+            timeline.append([model, ets or default_ts, inc])
+    return timeline
 
 
 def _parse_rollout(fp):
@@ -159,17 +197,21 @@ def _parse_rollout(fp):
                         ts, cwd, origin = p.get("timestamp"), p.get("cwd"), p.get("originator")
                 elif '"token_count"' in line:
                     try:
-                        p = json.loads(line)["payload"]
+                        obj = json.loads(line)
+                        p = obj["payload"]
                         if p.get("type") == "token_count" and p.get("info"):
                             info = p["info"]
                             events.append((info.get("total_token_usage") or {},
-                                           info.get("last_token_usage") or {}))
+                                           info.get("last_token_usage") or {},
+                                           obj.get("timestamp")))
                     except (ValueError, KeyError):
                         pass
                 elif '"token_usage_record"' in line:
                     try:
-                        p = json.loads(line)["payload"] or {}
-                        ledger.append((p.get("turn_id"), p.get("usage") or {}))
+                        obj = json.loads(line)
+                        p = obj["payload"] or {}
+                        ledger.append((p.get("turn_id"), p.get("usage") or {},
+                                       p.get("model"), obj.get("timestamp")))
                     except (ValueError, KeyError):
                         pass
                 elif '"turn_context"' in line:
@@ -178,7 +220,9 @@ def _parse_rollout(fp):
                         m = p.get("model")
                         if m:
                             votes[m] += 1
-                            turn_model.setdefault(p.get("turn_id"), m)
+                            tid = p.get("turn_id")
+                            if tid:
+                                turn_model.setdefault(tid, m)
                     except (ValueError, KeyError):
                         pass
     except OSError:
@@ -187,25 +231,37 @@ def _parse_rollout(fp):
         return None
     fallback = max(votes, key=votes.get) if votes else "?"
     if ledger:
-        # Attribute each call by the model of its own turn: a file's turn_context
-        # rows need not agree with what actually answered (a guardian fork bills
-        # under codex-auto-review while its parent's turns ran on the main model).
-        groups = defaultdict(lambda: {"events": [], "ledger": []})
-        for turn, usage in ledger:
-            groups[turn_model.get(turn) or fallback]["ledger"].append(usage)
+        # Prefer the model recorded on the ledger row itself (the model that
+        # actually answered that call). Older rows lack it, so fall back to the
+        # model of that turn's context: a guardian fork bills under
+        # codex-auto-review while its parent's turns ran on the main model.
+        agg = defaultdict(_zero)
+        timeline = []
+        for turn, usage, model, ets in ledger:
+            m = model or turn_model.get(turn) or fallback
+            u = {k: _int(usage.get(k)) for k in USAGE_KEYS}
+            if not any(u.values()):
+                continue
+            timeline.append([m, ets or ts or "?", u])
+            for k in USAGE_KEYS:
+                agg[m][k] += u[k]
+        rows = [(m, u) for m, u in agg.items() if any(u.values())]
     else:
-        groups = {fallback: {"events": events, "ledger": []}}
-    rows = [(m, own_usage(g["events"], g["ledger"])) for m, g in groups.items()]
-    rows = [(m, u) for m, u in rows if any(u.values())]
+        timeline = _snapshot_timeline(events, fallback, default_ts=ts or "?")
+        agg = defaultdict(_zero)
+        for m, _ets, u in timeline:
+            for k in USAGE_KEYS:
+                agg[m][k] += u[k]
+        rows = [(m, u) for m, u in agg.items() if any(u.values())]
     if not rows:
         return None
     last = events[-1][0] if events else {}
     return {"file": fp, "ts": ts or "?", "cwd": cwd or "?",
-            "origin": origin or "?", "rows": rows,
+            "origin": origin or "?", "rows": rows, "timeline": timeline,
             "counter": {k: _int(last.get(k)) for k in USAGE_KEYS}}
 
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 
 def _cache_path():
@@ -353,7 +409,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--roots", default="~/.codex/sessions;~/.codex/archived_sessions",
                     help="';'-separated rollout dirs (default: %(default)s)")
-    ap.add_argument("--days", type=int, default=0, help="only sessions from the last N days")
+    ap.add_argument("--days", type=int, default=0, help="only usage from the last N days")
     ap.add_argument("--prices", metavar="FILE", help="JSON price overrides (model -> {in,cached,out})")
     ap.add_argument("--top", type=int, default=12, help="projects to show (default: %(default)s)")
     ap.add_argument("--json", action="store_true", help="emit JSON instead of tables")
@@ -371,12 +427,23 @@ def main():
     if args.days:
         from datetime import datetime, timezone, timedelta
         cutoff = (datetime.now(timezone.utc) - timedelta(days=args.days)).strftime("%Y-%m-%dT%H:%M:%S")
-        sessions = [s for s in sessions if s["ts"] >= cutoff]
+        # Threads persist across days (Codex resumes one rollout file for weeks),
+        # so window the individual usage rows by event time, not the session's
+        # creation timestamp.
+        filtered = []
+        for s in sessions:
+            tl = [r for r in s.get("timeline", [])
+                  if r[1] != "?" and r[1] >= cutoff]
+            if tl:
+                filtered.append(dict(s, timeline=tl))
+        sessions = filtered
     if not sessions:
         print("no sessions with usage found", file=sys.stderr)
         return 1
 
-    rows = [dict(s, model=m, **u) for s in sessions for m, u in s["rows"]]
+    rows = [{"file": s["file"], "cwd": s["cwd"], "origin": s["origin"],
+             "model": m, "ts": ets, **u}
+            for s in sessions for m, ets, u in s["timeline"]]
     total = {k: sum(r[k] for r in rows) for k in USAGE_KEYS}
     total["sessions"] = len(sessions)
     by_model = bucket(rows, lambda r: r["model"])
@@ -388,12 +455,16 @@ def main():
     # The cumulative counters' own claim, kept to contrast with the ledger sum: it
     # exceeds it by inherited fork history (double-billed) and falls short of it by
     # everything compaction reset out of sight. Either way it is not consumption.
-    claimed = sum(s["counter"]["total_tokens"] for s in sessions)
+    # Only comparable to a session's full (unwindowed) history.
     own = total["total_tokens"]
-    inherited = sum(max(s["counter"]["total_tokens"]
-                        - sum(u["total_tokens"] for _, u in s["rows"]), 0) for s in sessions)
-    hidden = sum(max(sum(u["total_tokens"] for _, u in s["rows"])
-                     - s["counter"]["total_tokens"], 0) for s in sessions)
+    if args.days:
+        claimed = inherited = hidden = 0
+    else:
+        claimed = sum(s["counter"]["total_tokens"] for s in sessions)
+        inherited = sum(max(s["counter"]["total_tokens"]
+                            - sum(u["total_tokens"] for _, u in s["rows"]), 0) for s in sessions)
+        hidden = sum(max(sum(u["total_tokens"] for _, u in s["rows"])
+                         - s["counter"]["total_tokens"], 0) for s in sessions)
 
     if args.json:
         def slim(agg):
@@ -431,8 +502,9 @@ def main():
     hdr = ["key", "sessions", "tokens", "cache%", "out", "cost", "avg $/Mtok", "rate in/cache/out"]
     al = ["<", ">", ">", ">", ">", ">", ">", ">"]
 
+    stamps = [r["ts"] for r in rows if r["ts"] != "?"] or [s["ts"] for s in sessions]
     print(f"CODEX USAGE — {total['sessions']} sessions, "
-          f"{min(s['ts'] for s in sessions)[:10]} -> {max(s['ts'] for s in sessions)[:10]}"
+          f"{min(stamps)[:10]} -> {max(stamps)[:10]}"
           + (f" (last {args.days} days)" if args.days else ""))
     print(f"TOTAL: {fmt_tok(total['input_tokens'])} in ({fmt_tok(total['cached_input_tokens'])} cached, "
           f"{100 * total['cached_input_tokens'] / max(total['input_tokens'], 1):.1f}%) | "
